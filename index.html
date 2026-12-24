@@ -2,110 +2,199 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
-<title>Recorder</title>
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f0f13" media="(prefers-color-scheme: dark)">
+<title>Talk</title>
 <style>
-  body { font: 18px/1.45 -apple-system, system-ui, sans-serif; color: #2b2622; background: #faf7f2; max-width: 30rem; margin: 0 auto; padding: 2rem 1rem; text-align: center; }
-  button { font: inherit; min-height: 48px; padding: .6rem 1.2rem; border: 0; border-radius: 10px; background: #7a4b2a; color: #fff; margin: .4rem; }
-  #toggle { width: 10rem; height: 10rem; border-radius: 50%; font-size: 1.3rem; }
-  #toggle.on { background: #a3221a; }
-  audio { width: 100%; margin: 1rem 0; }
-  #time { font-size: 2rem; font-variant-numeric: tabular-nums; }
+  :root { color-scheme: light dark; --ground: #f2f2f7; --ink: #1c1c1e; --soft: #5a5a66; --action: #4a4ac4; --fill: #4a4ac4; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --ground: #0f0f13; --ink: #ededf2; --soft: #a9a9b6; --action: #aeaefa; --fill: #5555cc; --bad: #ff9d94; } }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  body { font: 18px/1.45 -apple-system, system-ui, sans-serif; color: var(--ink); background: var(--ground); min-height: 100dvh; display: grid; grid-template-rows: 1fr auto; justify-items: center; text-align: center; padding: 32px 24px calc(28px + env(safe-area-inset-bottom)); }
+  main { align-self: center; display: grid; gap: 10px; justify-items: center; max-width: 24rem; }
+  h1 { font-size: 30px; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance; }
+  #time { font-size: 68px; font-weight: 300; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  #detail { color: var(--soft); }
+  #level { width: 244px; height: 56px; display: flex; align-items: center; gap: 4px; margin: 10px 0; }
+  #level i { flex: 1; height: 6px; background: var(--action); border-radius: 3px; }
+  footer { width: 100%; max-width: 24rem; display: grid; gap: 6px; }
+  button { font: inherit; font-weight: 600; min-height: 48px; border: 0; background: none; color: var(--action); touch-action: manipulation; }
+  button.main { min-height: 84px; border-radius: 42px; background: var(--fill); color: #fff; font-size: 24px; font-weight: 700; }
+  button.bad { color: var(--bad); }
+  button:active { opacity: .8; }
+  :focus-visible { outline: 3px solid var(--action); outline-offset: 3px; }
 </style>
 </head>
 <body>
-<h1>Record a memory</h1>
-<button id="toggle">Record</button>
-<p id="time" role="timer">0:00</p>
-<p id="status" role="status">Tap Record and start talking.</p>
-<audio id="player" controls hidden></audio>
-<div id="after" hidden>
-  <button id="send">Save memory</button>
-  <button id="keep">Keep a copy on this phone</button>
-</div>
+<main>
+  <h1 id="title" role="status">Getting the microphone</h1>
+  <p id="time" role="timer" hidden>0:00</p>
+  <div id="level" aria-hidden="true" hidden><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <p id="detail"></p>
+</main>
+<footer>
+  <button class="main" id="main" hidden></button>
+  <button id="other" hidden></button>
+</footer>
 <script>
-  // Nothing is stored or sent anywhere by this page except to the app that opened it.
+  // Recordings go only to the app that opened this page. Each one is also kept on this phone until the app
+  // confirms it is safely in the family's Drive, and is offered again if that did not happen.
   const $ = id => document.getElementById(id);
-  const say = text => { $('status').textContent = text; };
   const MAX_SECONDS = 600;
-  let media, stream, blob, timer, appOrigin, safe = true;
+  let media, stream, timer, closing, awake, started, app, discard = false;
+  const unsent = new Set();
 
-  window.addEventListener('message', event => {
+  function show({ title, detail = '', main, other, live = false }) {
+    $('title').textContent = title;
+    $('detail').textContent = detail;
+    $('time').hidden = $('level').hidden = !live;
+    for (const [id, button] of [['main', main], ['other', other]]) {
+      $(id).hidden = !button;
+      if (button) { $(id).textContent = button[0]; $(id).onclick = button[1]; $(id).classList.toggle('bad', button[2] === 'bad'); }
+    }
+  }
+
+  function db(mode, run) {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('recordings', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('unsaved', { keyPath: 'id' });
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const change = open.result.transaction('unsaved', mode);
+        const request = run(change.objectStore('unsaved'));
+        change.oncomplete = () => { open.result.close(); resolve(request.result); };
+        change.onerror = change.onabort = () => { open.result.close(); reject(change.error); };
+      };
+    });
+  }
+
+  const send = recording => window.opener.postMessage({ type: 'recording', recording }, app);
+  window.addEventListener('message', async event => {
     if (!window.opener || event.source !== window.opener) return;
     if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(event.origin)) return;
-    if (event.data.type === 'hello') appOrigin = event.origin;
-    if (event.data.type === 'saved') { safe = true; say('✓ Saved. You can close this page.'); }
-    if (event.data.type === 'failed') { $('send').disabled = false; say('The app could not save it. Try again, or keep a copy.'); }
+    const { type, id } = event.data;
+    if (type === 'hello' && !app) {
+      app = event.origin;
+      // Anything an earlier visit could not deliver. The app ignores ones it already has.
+      try { (await db('readonly', store => store.getAll())).forEach(send); } catch (e) { /* Storage is off on this phone. */ }
+    }
+    if (type === 'received' && unsent.delete(id) && !unsent.size) finish();
+    if (type === 'saved') db('readwrite', store => store.delete(id)).catch(() => {});
   });
-  if (window.opener) window.opener.postMessage({ type: 'ready' }, '*');
 
-  $('toggle').onclick = async () => {
-    if (media && media.state === 'recording') return media.stop();
-    if (!safe && !confirm('Replace the recording you have not saved?')) return;
-    $('toggle').disabled = true;
+  function finish() {
+    show({ title: 'Got it', detail: 'It is going into your book now.', main: ['Back to your book', () => window.close()], other: ['Record another', record] });
+    closing = setTimeout(() => window.close(), 900);
+  }
+
+  async function record() {
+    clearTimeout(closing);
+    show({ title: 'Getting the microphone' });
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      // AAC first because every device plays it. Chrome's plain audio/mp4 can hold Opus instead.
       const type = ['audio/mp4;codecs=mp4a.40.2', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
       media = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 64000 });
     } catch (e) {
       if (stream) stream.getTracks().forEach(t => t.stop());
-      $('toggle').disabled = false;
-      return say('Could not use the microphone: ' + e.message);
+      const blocked = e.name === 'NotAllowedError';
+      return show({ title: blocked ? 'The microphone is off for this page' : 'The microphone did not start',
+        detail: blocked ? 'Allow it when your phone asks, or in your browser’s settings for this website.' : 'Another app may be using it. Close that app and try again.',
+        main: ['Start recording', record] });
     }
     const chunks = [];
-    const started = Date.now();
-    media.ondataavailable = e => chunks.push(e.data);
-    media.onstop = () => {
-      clearInterval(timer);
-      stream.getTracks().forEach(t => t.stop());
-      blob = new Blob(chunks, { type: media.mimeType });
-      URL.revokeObjectURL($('player').src);
-      $('player').src = URL.createObjectURL(blob);
-      $('player').hidden = $('after').hidden = $('send').disabled = false;
-      $('toggle').textContent = 'Record again';
-      $('toggle').className = '';
-      say('Listen back, then save.');
-    };
+    discard = false;
+    media.ondataavailable = event => chunks.push(event.data);
+    media.onstop = () => stopped(new Blob(chunks, { type: media.mimeType }));
+    // A call or another app can take the microphone. Keep what was said up to then.
+    stream.getAudioTracks()[0].onended = () => { if (media.state === 'recording') media.stop(); };
     media.start(1000);
-    safe = false;
-    $('player').hidden = $('after').hidden = true;
-    $('toggle').disabled = false;
-    $('toggle').textContent = 'Stop';
-    $('toggle').className = 'on';
-    say('Recording…');
+    // Phones stop recording when the screen locks, and nobody touches the screen while talking.
+    if (navigator.wakeLock) navigator.wakeLock.request('screen').then(lock => { awake = lock; }).catch(() => {});
+    started = Date.now();
+    $('time').textContent = '0:00';
+    show({ title: 'Go ahead, I’m listening', live: true, main: ['Done', () => { if (media.state === 'recording') media.stop(); }], other: ['Throw this one away', () => {
+      if (confirm('Throw this recording away?')) { discard = true; if (media.state === 'recording') media.stop(); }
+    }, 'bad'] });
     timer = setInterval(() => {
       const s = Math.floor((Date.now() - started) / 1000);
       $('time').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      if (s === MAX_SECONDS - 30) $('detail').textContent = '30 seconds left. You can always record another.';
       if (s >= MAX_SECONDS && media.state === 'recording') media.stop();
     }, 250);
-  };
+    listen();
+  }
 
-  $('send').onclick = () => {
-    if (!window.opener || !appOrigin) {
-      return say('Not connected to the app. Keep a copy, then choose it in the app under "Or choose a saved recording".');
+  /** The bars move with your voice, newest on the right, so you can see that the phone hears you. */
+  function listen() {
+    const context = new AudioContext();
+    const meter = context.createAnalyser();
+    context.createMediaStreamSource(stream).connect(meter);
+    const samples = new Uint8Array(meter.fftSize);
+    const bars = [...$('level').children];
+    const heights = bars.map(() => 6);
+    let peak = 0, shifted = 0;
+    (function tick(now = 0) {
+      if (media.state !== 'recording') return context.close();
+      meter.getByteTimeDomainData(samples);
+      peak = Math.max(peak, Math.min(1, Math.max(...samples.map(v => Math.abs(v - 128))) / 50));
+      if (now - shifted > 90) {
+        heights.push(6 + peak * 50);
+        heights.shift();
+        bars.forEach((bar, i) => { bar.style.height = heights[i] + 'px'; });
+        shifted = now;
+        peak = 0;
+      }
+      requestAnimationFrame(tick);
+    })();
+  }
+
+  async function stopped(blob) {
+    clearInterval(timer);
+    if (awake) awake.release();
+    stream.getTracks().forEach(t => t.stop());
+    if (discard) return show({ title: 'Thrown away', main: ['Record again', record], other: ['Back to your book', () => window.close()] });
+    const now = new Date();
+    const recording = {
+      id: crypto.randomUUID(), mime: blob.type, seconds: Math.round((now - started) / 1000), buffer: await blob.arrayBuffer(),
+      date: [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-'),
+    };
+    unsent.add(recording.id);
+    let kept = true;
+    try { await db('readwrite', store => store.put(recording)); } catch (e) { kept = false; }
+    const copy = ['Keep a copy of the audio', () => share(blob, recording.date)];
+    if (!window.opener || !app) {
+      return show({ title: kept ? 'Kept on this phone' : 'Not in your book yet',
+        detail: kept ? 'This page lost touch with your book. Open the book and tap Talk, and this recording will go in.' : 'This page lost touch with your book, so keep a copy before you leave.',
+        main: copy, other: ['Record another', record] });
     }
-    $('send').disabled = true;
-    window.opener.postMessage({ type: 'audio', blob }, appOrigin);
-    say('Sent. Go back to the app to see it finish saving, and leave this page open until it does.');
-    // Phones may pause the app while it is in the background, so allow another try.
-    setTimeout(() => { if (!safe) $('send').disabled = false; }, 30000);
-  };
+    show({ title: 'Passing it to your book' });
+    send(recording);
+    // Phones can pause the book while this page is in front. It wakes up as soon as this page closes.
+    setTimeout(() => { 
+      if (!unsent.has(recording.id)) return;
+      show(kept ? { title: 'Got it', detail: 'Go back to your book to see it appear.', main: ['Back to your book', () => window.close()], other: copy }
+        : { title: 'Not in your book yet', detail: 'Your book has not answered, and this phone could not store the recording. Keep a copy before you go back.', main: copy, other: ['Back to your book', () => window.close()] });
+    }, 1500);
+  }
 
-  $('keep').onclick = async () => {
-    const file = new File([blob], 'memory.' + (blob.type.includes('mp4') ? 'm4a' : 'webm'), { type: blob.type });
+  async function share(blob, date) {
+    const file = new File([blob], `${date} memory.${blob.type.includes('mp4') ? 'm4a' : 'webm'}`, { type: blob.type });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') say('Could not share: ' + e.message); }
+      try { await navigator.share({ files: [file] }); } catch (e) { /* They closed the share sheet. */ }
       return;
     }
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = file.name;
-    a.click();
-  };
+    Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name }).click();
+  }
 
-  window.addEventListener('beforeunload', e => { if (!safe) e.preventDefault(); });
+  window.addEventListener('beforeunload', event => { if (media && media.state === 'recording') event.preventDefault(); });
+  if (window.opener) {
+    window.opener.postMessage({ type: 'ready' }, '*');
+    record();
+  } else {
+    show({ title: 'Open this from your book', detail: 'Tap Talk in the Memories app, and this page will record and send it there.' });
+  }
 </script>
 </body>
 </html>
