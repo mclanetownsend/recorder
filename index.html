@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Recorder</title>
+<style>
+  body { font: 18px/1.45 -apple-system, system-ui, sans-serif; color: #2b2622; background: #faf7f2; max-width: 30rem; margin: 0 auto; padding: 2rem 1rem; text-align: center; }
+  button { font: inherit; min-height: 48px; padding: .6rem 1.2rem; border: 0; border-radius: 10px; background: #7a4b2a; color: #fff; margin: .4rem; }
+  #toggle { width: 10rem; height: 10rem; border-radius: 50%; font-size: 1.3rem; }
+  #toggle.on { background: #a3221a; }
+  audio { width: 100%; margin: 1rem 0; }
+  #time { font-size: 2rem; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Record a memory</h1>
+<button id="toggle">Record</button>
+<p id="time" role="timer">0:00</p>
+<p id="status" role="status">Tap Record and start talking.</p>
+<audio id="player" controls hidden></audio>
+<div id="after" hidden>
+  <button id="send">Save memory</button>
+  <button id="keep">Keep a copy on this phone</button>
+</div>
+<script>
+  // Nothing is stored or sent anywhere by this page except to the app that opened it.
+  const $ = id => document.getElementById(id);
+  const say = text => { $('status').textContent = text; };
+  const MAX_SECONDS = 600;
+  let media, stream, blob, timer, appOrigin, safe = true;
+
+  window.addEventListener('message', event => {
+    if (!window.opener || event.source !== window.opener) return;
+    if (!/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(event.origin)) return;
+    if (event.data.type === 'hello') appOrigin = event.origin;
+    if (event.data.type === 'saved') { safe = true; say('✓ Saved. You can close this page.'); }
+    if (event.data.type === 'failed') { $('send').disabled = false; say('The app could not save it. Try again, or keep a copy.'); }
+  });
+  if (window.opener) window.opener.postMessage({ type: 'ready' }, '*');
+
+  $('toggle').onclick = async () => {
+    if (media && media.state === 'recording') return media.stop();
+    if (!safe && !confirm('Replace the recording you have not saved?')) return;
+    $('toggle').disabled = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // AAC first because every device plays it. Chrome's plain audio/mp4 can hold Opus instead.
+      const type = ['audio/mp4;codecs=mp4a.40.2', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
+      media = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 64000 });
+    } catch (e) {
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      $('toggle').disabled = false;
+      return say('Could not use the microphone: ' + e.message);
+    }
+    const chunks = [];
+    const started = Date.now();
+    media.ondataavailable = e => chunks.push(e.data);
+    media.onstop = () => {
+      clearInterval(timer);
+      stream.getTracks().forEach(t => t.stop());
+      blob = new Blob(chunks, { type: media.mimeType });
+      URL.revokeObjectURL($('player').src);
+      $('player').src = URL.createObjectURL(blob);
+      $('player').hidden = $('after').hidden = $('send').disabled = false;
+      $('toggle').textContent = 'Record again';
+      $('toggle').className = '';
+      say('Listen back, then save.');
+    };
+    media.start(1000);
+    safe = false;
+    $('player').hidden = $('after').hidden = true;
+    $('toggle').disabled = false;
+    $('toggle').textContent = 'Stop';
+    $('toggle').className = 'on';
+    say('Recording…');
+    timer = setInterval(() => {
+      const s = Math.floor((Date.now() - started) / 1000);
+      $('time').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      if (s >= MAX_SECONDS && media.state === 'recording') media.stop();
+    }, 250);
+  };
+
+  $('send').onclick = () => {
+    if (!window.opener || !appOrigin) {
+      return say('Not connected to the app. Keep a copy, then choose it in the app under "Or choose a saved recording".');
+    }
+    $('send').disabled = true;
+    window.opener.postMessage({ type: 'audio', blob }, appOrigin);
+    say('Sent. Go back to the app to see it finish saving, and leave this page open until it does.');
+    // Phones may pause the app while it is in the background, so allow another try.
+    setTimeout(() => { if (!safe) $('send').disabled = false; }, 30000);
+  };
+
+  $('keep').onclick = async () => {
+    const file = new File([blob], 'memory.' + (blob.type.includes('mp4') ? 'm4a' : 'webm'), { type: blob.type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') say('Could not share: ' + e.message); }
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    a.click();
+  };
+
+  window.addEventListener('beforeunload', e => { if (!safe) e.preventDefault(); });
+</script>
+</body>
+</html>
